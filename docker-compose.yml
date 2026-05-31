@@ -26,6 +26,18 @@ services:
       - gitlab
     volumes:
       - ./data/gitlab-runner/config:/etc/gitlab-runner
+      # CI 共享缓存卷：按各语言默认路径挂载，零侵入
+      # 宿主机 ls ./data/ci-cache/ 即可查看所有缓存
+      # Maven: /root/.m2/repository → ./data/ci-cache/maven
+      # npm:   /root/.npm           → ./data/ci-cache/npm
+      # pip:   /root/.cache/pip     → ./data/ci-cache/pip
+      # Gradle: /root/.gradle/caches → ./data/ci-cache/gradle
+      # Go:    /root/go/pkg/mod     → ./data/ci-cache/go
+      - ./data/ci-cache/maven:/root/.m2/repository
+      - ./data/ci-cache/npm:/root/.npm
+      - ./data/ci-cache/pip:/root/.cache/pip
+      - ./data/ci-cache/gradle:/root/.gradle/caches
+      - ./data/ci-cache/go:/root/go/pkg/mod
       # Linux 需要挂载 Docker Socket：- /var/run/docker.sock:/var/run/docker.sock
       # Windows 下此路径不存在，通过 DOCKER_HOST + --docker-host 以 TCP 方式连接 Docker，无需挂载
     environment:
@@ -33,6 +45,17 @@ services:
       - DOCKER_HOST=tcp://host.docker.internal:2375
     entrypoint: >
       /bin/sh -c "
-      gitlab-runner register --non-interactive --url http://192.168.56.1:8929 --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5 --executor docker --docker-image alpine:latest --description 'docker-runner' --docker-host tcp://host.docker.internal:2375 &&
+      gitlab-runner register --non-interactive
+        --url http://192.168.56.1:8929
+        --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5
+        --executor docker
+        --docker-image alpine:latest
+        --description 'docker-runner'
+        --docker-host tcp://host.docker.internal:2375
+        --docker-volumes /root/.m2/repository:/root/.m2/repository
+        --docker-volumes /root/.npm:/root/.npm
+        --docker-volumes /root/.cache/pip:/root/.cache/pip
+        --docker-volumes /root/.gradle/caches:/root/.gradle/caches
+        --docker-volumes /root/go/pkg/mod:/root/go/pkg/mod &&
       gitlab-runner run
       "

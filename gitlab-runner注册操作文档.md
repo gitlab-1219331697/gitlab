@@ -62,6 +62,17 @@ services:
       - gitlab
     volumes:
       - ./data/gitlab-runner/config:/etc/gitlab-runner
+      # CI 共享缓存卷：按各语言默认路径挂载，零侵入
+      # Maven: /root/.m2/repository → ./data/ci-cache/maven
+      # npm:   /root/.npm           → ./data/ci-cache/npm
+      # pip:   /root/.cache/pip     → ./data/ci-cache/pip
+      # Gradle: /root/.gradle/caches → ./data/ci-cache/gradle
+      # Go:    /root/go/pkg/mod     → ./data/ci-cache/go
+      - ./data/ci-cache/maven:/root/.m2/repository
+      - ./data/ci-cache/npm:/root/.npm
+      - ./data/ci-cache/pip:/root/.cache/pip
+      - ./data/ci-cache/gradle:/root/.gradle/caches
+      - ./data/ci-cache/go:/root/go/pkg/mod
       # Linux 需要挂载 Docker Socket：- /var/run/docker.sock:/var/run/docker.sock
       # Windows 下无需挂载，通过 DOCKER_HOST + --docker-host 以 TCP 方式连接 Docker
     environment:
@@ -69,7 +80,18 @@ services:
       - DOCKER_HOST=tcp://host.docker.internal:2375
     entrypoint: >
       /bin/sh -c "
-      gitlab-runner register --non-interactive --url http://192.168.56.1:8929 --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5 --executor docker --docker-image alpine:latest --description 'docker-runner' --docker-host tcp://host.docker.internal:2375 &&
+      gitlab-runner register --non-interactive
+        --url http://192.168.56.1:8929
+        --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5
+        --executor docker
+        --docker-image alpine:latest
+        --description 'docker-runner'
+        --docker-host tcp://host.docker.internal:2375
+        --docker-volumes /root/.m2/repository:/root/.m2/repository
+        --docker-volumes /root/.npm:/root/.npm
+        --docker-volumes /root/.cache/pip:/root/.cache/pip
+        --docker-volumes /root/.gradle/caches:/root/.gradle/caches
+        --docker-volumes /root/go/pkg/mod:/root/go/pkg/mod &&
       gitlab-runner run
       "
 ```
@@ -84,6 +106,7 @@ services:
 | `--executor docker` | 使用 Docker 执行器，每个 CI 作业在独立容器中运行 |
 | `--docker-image alpine:latest` | 默认镜像，CI 作业中可通过 `image` 字段覆盖 |
 | `--docker-host tcp://host.docker.internal:2375` | ⚠️ **Windows 必须指定**，通过 TCP 连接宿主机 Docker，而非挂载 Socket |
+| `--docker-volumes /root/.m2/repository:/root/.m2/repository` 等 | ⚠️ **必须添加**，按各语言默认缓存路径挂载，CI 脚本无需任何缓存配置即可生效 |
 | Docker Socket 挂载 | Linux 需要 `/var/run/docker.sock:/var/run/docker.sock`；Windows 无需挂载，通过 `--docker-host` TCP 连接 |
 | `gitlab-runner run` | 注册完成后启动 Runner 服务，必须放在 `&&` 之后 |
 
@@ -92,7 +115,7 @@ services:
 | 配置项 | Linux | Windows Docker Desktop |
 |--------|-------|------------------------|
 | Docker Socket 挂载 | `/var/run/docker.sock:/var/run/docker.sock` | ⚠️ 无需挂载，宿主机不存在该路径 |
-| `--docker-volumes` | `--docker-volumes /var/run/docker.sock:/var/run/docker.sock` | 不需要，通过 `--docker-host` 连接 |
+| `--docker-volumes` | Socket + 各语言默认路径（如 `/root/.m2/repository`、`/root/.npm` 等） | 各语言默认路径（无需 Socket，通过 `--docker-host` 连接） |
 | `--docker-host` | 可不指定 | ⚠️ **必须指定** `tcp://host.docker.internal:2375` |
 | Docker Desktop 设置 | — | 需开启 **Expose daemon on tcp://localhost:2375 without TLS** |
 
@@ -135,7 +158,7 @@ Starting multi-runner from /etc/gitlab-runner/config.toml...
 
 ## 六、在 Maven 工程中使用
 
-Runner 默认镜像是 `alpine`，不包含 Maven/JDK。在项目的 `.gitlab-ci.yml` 中指定 Maven 镜像即可：
+Runner 默认镜像是 `alpine`，不包含 Maven/JDK。在项目的 `.gitlab-ci.yml` 中指定 Maven 镜像即可，**无需任何缓存配置**：
 
 ```yaml
 stages:
@@ -149,6 +172,39 @@ maven-build:
   artifacts:
     paths:
       - target/*.jar
+```
+
+### CI 共享缓存说明
+
+Runner 通过 `--docker-volumes` 按各语言默认缓存路径挂载卷，**零侵入**——CI 脚本无需任何缓存配置，语言原生行为自动生效：
+
+| 语言 | 容器内默认路径 | 宿主机路径 | CI 脚本配置 |
+|------|---------------|-----------|------------|
+| **Maven** | `/root/.m2/repository` | `./data/ci-cache/maven/` | 无需配置 |
+| **Node/npm** | `/root/.npm` | `./data/ci-cache/npm/` | 无需配置 |
+| **Python/pip** | `/root/.cache/pip` | `./data/ci-cache/pip/` | 无需配置 |
+| **Gradle** | `/root/.gradle/caches` | `./data/ci-cache/gradle/` | 无需配置 |
+| **Go** | `/root/go/pkg/mod` | `./data/ci-cache/go/` | 无需配置 |
+
+### 缓存可见性操作
+
+```bash
+# 查看所有缓存
+ls ./data/ci-cache/
+
+# 查看某语言缓存大小
+du -sh ./data/ci-cache/maven/
+du -sh ./data/ci-cache/npm/
+
+# 查看缓存包数量
+find ./data/ci-cache/maven/ -name '*.jar' | wc -l
+find ./data/ci-cache/npm/ -name '*.tgz' | wc -l
+
+# 清理某语言缓存
+rm -rf ./data/ci-cache/maven/*
+
+# 清理全部缓存
+rm -rf ./data/ci-cache/*
 ```
 
 ---
@@ -215,7 +271,7 @@ shutdown_timeout = 0              # 优雅关闭超时时间（秒），0 表示
     disable_entrypoint_overwrite = false  # 是否禁止覆盖容器入口点
     oom_kill_disable = false      # 是否禁用 OOM Killer
     disable_cache = false         # 是否禁用缓存
-    volumes = ["/cache"]  # 挂载卷：缓存目录（Windows 通过 host 字段连接 Docker，无需挂载 Socket；Linux 可添加 "/var/run/docker.sock:/var/run/docker.sock"）
+    volumes = ["/root/.m2/repository:/root/.m2/repository", "/root/.npm:/root/.npm", "/root/.cache/pip:/root/.cache/pip", "/root/.gradle/caches:/root/.gradle/caches", "/root/go/pkg/mod:/root/go/pkg/mod", "/cache"]  # 挂载卷：按各语言默认路径挂载，零侵入；/cache 为 Runner 默认缓存（Windows 通过 host 字段连接 Docker，无需挂载 Socket；Linux 可添加 "/var/run/docker.sock:/var/run/docker.sock"）
     volume_keep = false           # 容器删除后是否保留卷
     shm_size = 0                  # /dev/shm 大小（字节），0 表示使用默认值
     network_mtu = 0               # 网络 MTU 值，0 表示使用默认值
@@ -228,6 +284,6 @@ shutdown_timeout = 0              # 优雅关闭超时时间（秒），0 表示
 | `concurrent` | 1 | 4~10 | 根据服务器资源调整，控制同时运行的作业数 |
 | `privileged` | false | true（如需 DinD） | Docker-in-Docker 构建需设为 true |
 | `image` | alpine:latest | 按需修改 | 修改默认镜像，或在 `.gitlab-ci.yml` 中覆盖 |
-| `volumes` | — | 按需添加 | 如需 Maven 本地仓库缓存可添加 `~/.m2:/root/.m2` |
+| `volumes` | `["/cache"]` | `["/root/.m2/repository:/root/.m2/repository", "/root/.npm:/root/.npm", ...]` | 按各语言默认路径挂载，零侵入，CI 脚本无需配置 |
 
 > ⚠️ 修改 config.toml 后需重启 Runner 容器：`docker restart gitlab-runner`
