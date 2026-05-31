@@ -17,3 +17,22 @@ services:
       - ./data/gitlab/logs:/var/log/gitlab
       - ./data/gitlab/data:/var/opt/gitlab
     shm_size: '2g'
+
+  gitlab-runner:
+    image: gitlab/gitlab-runner:latest
+    container_name: gitlab-runner
+    restart: always
+    depends_on:
+      - gitlab
+    volumes:
+      - ./data/gitlab-runner/config:/etc/gitlab-runner
+      # Linux 需要挂载 Docker Socket：- /var/run/docker.sock:/var/run/docker.sock
+      # Windows 下此路径不存在，通过 DOCKER_HOST + --docker-host 以 TCP 方式连接 Docker，无需挂载
+    environment:
+      - CI_SERVER_URL=http://192.168.56.1:8929
+      - DOCKER_HOST=tcp://host.docker.internal:2375
+    entrypoint: >
+      /bin/sh -c "
+      gitlab-runner register --non-interactive --url http://192.168.56.1:8929 --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5 --executor docker --docker-image alpine:latest --description 'docker-runner' --docker-host tcp://host.docker.internal:2375 &&
+      gitlab-runner run
+      "
