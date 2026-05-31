@@ -3,12 +3,13 @@ services:
     image: gitlab/gitlab-ce:latest
     container_name: gitlab
     restart: always
-    hostname: 192.168.56.1
+    hostname: gitlab.example.com
     environment:
       GITLAB_OMNIBUS_CONFIG: |
         external_url 'http://192.168.56.1:8929'
         gitlab_rails['gitlab_shell_ssh_port'] = 2222
         gitlab_rails['initial_root_password'] = 'Password2024!'
+        gitlab_rails['time_zone'] = 'Asia/Shanghai'
     ports:
       - '8929:8929'
       - '2222:22'
@@ -16,7 +17,16 @@ services:
       - ./data/gitlab/config:/etc/gitlab
       - ./data/gitlab/logs:/var/log/gitlab
       - ./data/gitlab/data:/var/opt/gitlab
+      # CI/CD Artifacts 持久化卷：存储流水线上传的构建产物和测试报告
+      # 如 .gitlab-ci.yml 中 unit-test 的 junit 报告（target/surefire-reports/TEST-*.xml）
+      # 注意：Docker 挂载规则为子路径命名卷覆盖父路径 bind mount，此命名卷优先于
+      # ./data/gitlab/data:/var/opt/gitlab 的 bind mount。若删除此命名卷，artifacts 目录
+      # 将回退到 bind mount，导致目录权限与 GitLab 内部预期不一致（需 git 用户所有权），
+      # CI 作业上传 artifacts 时会报 500 Internal Server Error
+      - gitlab-artifacts:/var/opt/gitlab/gitlab-rails/shared/artifacts
     shm_size: '2g'
+    networks:
+      - gitlab-net
 
   gitlab-runner:
     image: gitlab/gitlab-runner:latest
@@ -33,29 +43,66 @@ services:
       # pip:   /root/.cache/pip     → ./data/ci-cache/pip
       # Gradle: /root/.gradle/caches → ./data/ci-cache/gradle
       # Go:    /root/go/pkg/mod     → ./data/ci-cache/go
+      # cache:  /cache              → ./data/ci-cache/cache  (Runner 默认缓存目录)
+      # builds: /builds             → ./data/ci-cache/builds (Runner 默认构建目录)
       - ./data/ci-cache/maven:/root/.m2/repository
       - ./data/ci-cache/npm:/root/.npm
       - ./data/ci-cache/pip:/root/.cache/pip
       - ./data/ci-cache/gradle:/root/.gradle/caches
       - ./data/ci-cache/go:/root/go/pkg/mod
+      - ./data/ci-cache/cache:/cache
+      - ./data/ci-cache/builds:/builds
+      - ./data/gitlab-runner/home:/home/gitlab-runner
       # Linux 需要挂载 Docker Socket：- /var/run/docker.sock:/var/run/docker.sock
       # Windows 下此路径不存在，通过 DOCKER_HOST + --docker-host 以 TCP 方式连接 Docker，无需挂载
     environment:
       - CI_SERVER_URL=http://192.168.56.1:8929
       - DOCKER_HOST=tcp://host.docker.internal:2375
-    entrypoint: >
-      /bin/sh -c "
-      gitlab-runner register --non-interactive
-        --url http://192.168.56.1:8929
-        --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5
-        --executor docker
-        --docker-image alpine:latest
-        --description 'docker-runner'
-        --docker-host tcp://host.docker.internal:2375
-        --docker-volumes /root/.m2/repository:/root/.m2/repository
-        --docker-volumes /root/.npm:/root/.npm
-        --docker-volumes /root/.cache/pip:/root/.cache/pip
-        --docker-volumes /root/.gradle/caches:/root/.gradle/caches
-        --docker-volumes /root/go/pkg/mod:/root/go/pkg/mod &&
-      gitlab-runner run
-      "
+      - TZ=Asia/Shanghai
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        apk add --no-cache tzdata
+        # 动态获取宿主机上 ci-cache 的绝对路径（无需 docker CLI）：
+        # 从 /proc/1/mountinfo 读取挂载信息，找到 /root/.m2/repository 的宿主机路径
+        # 自动处理 Windows(Docker Desktop) / Linux 路径差异
+        HOST_MAVEN=$$(awk '/ \/root\/.m2\/repository /{print $$4}' /proc/1/mountinfo)
+        CACHE_BASE=$$(echo "$$HOST_MAVEN" | sed 's|/maven$$||')
+        # Windows Docker Desktop: /Users/xxx → /host_mnt/c/Users/xxx
+        # Linux: 路径已经是绝对路径，无需转换
+        if echo "$$CACHE_BASE" | grep -q '^/Users/'; then
+          CACHE_BASE="/host_mnt/c$$CACHE_BASE"
+        fi
+        echo "Detected CI_CACHE_DIR: $${CACHE_BASE}"
+        gitlab-runner register --non-interactive \
+          --url http://192.168.56.1:8929 \
+          --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5 \
+          --executor docker \
+          --docker-image alpine:latest \
+          --description 'docker-runner' \
+          --docker-host tcp://host.docker.internal:2375 \
+          --docker-disable-cache=true \
+          --docker-pull-policy if-not-present \
+          --docker-network-mode gitlab_gitlab-net \
+          --env TZ=Asia/Shanghai \
+          --docker-volumes $${CACHE_BASE}/maven:/root/.m2/repository \
+          --docker-volumes $${CACHE_BASE}/npm:/root/.npm \
+          --docker-volumes $${CACHE_BASE}/pip:/root/.cache/pip \
+          --docker-volumes $${CACHE_BASE}/gradle:/root/.gradle/caches \
+          --docker-volumes $${CACHE_BASE}/go:/root/go/pkg/mod \
+          --docker-volumes $${CACHE_BASE}/cache:/cache \
+          --docker-volumes $${CACHE_BASE}/builds:/builds &&
+        gitlab-runner run
+    networks:
+      - gitlab-net
+
+networks:
+  gitlab-net:
+    driver: bridge
+
+# 命名卷声明
+# gitlab-artifacts: CI/CD 流水线 artifacts 持久化存储（测试报告、构建产物等）
+# 删除此卷会导致 CI 上传 artifacts 时报 500 Internal Server Error（权限不一致）
+volumes:
+  gitlab-artifacts:

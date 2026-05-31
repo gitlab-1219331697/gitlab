@@ -52,7 +52,10 @@ services:
       - ./data/gitlab/config:/etc/gitlab
       - ./data/gitlab/logs:/var/log/gitlab
       - ./data/gitlab/data:/var/opt/gitlab
+      - gitlab-artifacts:/var/opt/gitlab/gitlab-rails/shared/artifacts
     shm_size: '2g'
+    networks:
+      - gitlab-net
 
   gitlab-runner:
     image: gitlab/gitlab-runner:latest
@@ -68,33 +71,66 @@ services:
       # pip:   /root/.cache/pip     → ./data/ci-cache/pip
       # Gradle: /root/.gradle/caches → ./data/ci-cache/gradle
       # Go:    /root/go/pkg/mod     → ./data/ci-cache/go
+      # cache:  /cache              → ./data/ci-cache/cache  (Runner 默认缓存目录)
+      # builds: /builds             → ./data/ci-cache/builds (Runner 默认构建目录)
       - ./data/ci-cache/maven:/root/.m2/repository
       - ./data/ci-cache/npm:/root/.npm
       - ./data/ci-cache/pip:/root/.cache/pip
       - ./data/ci-cache/gradle:/root/.gradle/caches
       - ./data/ci-cache/go:/root/go/pkg/mod
+      - ./data/ci-cache/cache:/cache
+      - ./data/ci-cache/builds:/builds
+      - ./data/gitlab-runner/home:/home/gitlab-runner
       # Linux 需要挂载 Docker Socket：- /var/run/docker.sock:/var/run/docker.sock
       # Windows 下无需挂载，通过 DOCKER_HOST + --docker-host 以 TCP 方式连接 Docker
     environment:
       - CI_SERVER_URL=http://192.168.56.1:8929
       - DOCKER_HOST=tcp://host.docker.internal:2375
-    entrypoint: >
-      /bin/sh -c "
-      gitlab-runner register --non-interactive
-        --url http://192.168.56.1:8929
-        --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5
-        --executor docker
-        --docker-image alpine:latest
-        --description 'docker-runner'
-        --docker-host tcp://host.docker.internal:2375
-        --docker-volumes /root/.m2/repository:/root/.m2/repository
-        --docker-volumes /root/.npm:/root/.npm
-        --docker-volumes /root/.cache/pip:/root/.cache/pip
-        --docker-volumes /root/.gradle/caches:/root/.gradle/caches
-        --docker-volumes /root/go/pkg/mod:/root/go/pkg/mod &&
-      gitlab-runner run
-      "
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # 动态获取宿主机上 ci-cache 的绝对路径（无需 docker CLI）：
+        # 从 /proc/1/mountinfo 读取挂载信息，找到 /root/.m2/repository 的宿主机路径
+        # 自动处理 Windows(Docker Desktop) / Linux 路径差异
+        HOST_MAVEN=$$(awk '/ \/root\/.m2\/repository /{print $$4}' /proc/1/mountinfo)
+        CACHE_BASE=$$(echo "$$HOST_MAVEN" | sed 's|/maven$$||')
+        # Windows Docker Desktop: /Users/xxx → /host_mnt/c/Users/xxx
+        # Linux: 路径已经是绝对路径，无需转换
+        if echo "$$CACHE_BASE" | grep -q '^/Users/'; then
+          CACHE_BASE="/host_mnt/c$$CACHE_BASE"
+        fi
+        echo "Detected CI_CACHE_DIR: $${CACHE_BASE}"
+        gitlab-runner register --non-interactive \
+          --url http://192.168.56.1:8929 \
+          --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5 \
+          --executor docker \
+          --docker-image alpine:latest \
+          --description 'docker-runner' \
+          --docker-host tcp://host.docker.internal:2375 \
+          --docker-network-mode gitlab_gitlab-net \
+          --docker-volumes $${CACHE_BASE}/maven:/root/.m2/repository \
+          --docker-volumes $${CACHE_BASE}/npm:/root/.npm \
+          --docker-volumes $${CACHE_BASE}/pip:/root/.cache/pip \
+          --docker-volumes $${CACHE_BASE}/gradle:/root/.gradle/caches \
+          --docker-volumes $${CACHE_BASE}/go:/root/go/pkg/mod \
+          --docker-volumes $${CACHE_BASE}/cache:/cache \
+          --docker-volumes $${CACHE_BASE}/builds:/builds &&
+        gitlab-runner run
+    networks:
+      - gitlab-net
+
+networks:
+  gitlab-net:
+    driver: bridge
+
+volumes:
+  gitlab-artifacts:
 ```
+
+> 💡 **动态路径原理**：entrypoint 脚本从 `/proc/1/mountinfo` 读取 Runner 容器自身的挂载信息，自动解析出 `ci-cache` 在宿主机上的绝对路径，无需硬编码。Windows Docker Desktop 下自动添加 `/host_mnt/c` 前缀，Linux 下直接使用原始路径。换机器、换目录零配置即可工作。
+
+> 💡 **孤儿卷消除**：`/cache` 和 `/builds` 也改为 bind mount 到 `./data/ci-cache/` 下，避免 Runner 创建不透明的 named volume（如 `runner-xxx-cache-xxx`），所有数据集中管理、一目了然。
 
 ### 4.2 关键配置说明
 
@@ -106,7 +142,7 @@ services:
 | `--executor docker` | 使用 Docker 执行器，每个 CI 作业在独立容器中运行 |
 | `--docker-image alpine:latest` | 默认镜像，CI 作业中可通过 `image` 字段覆盖 |
 | `--docker-host tcp://host.docker.internal:2375` | ⚠️ **Windows 必须指定**，通过 TCP 连接宿主机 Docker，而非挂载 Socket |
-| `--docker-volumes /root/.m2/repository:/root/.m2/repository` 等 | ⚠️ **必须添加**，按各语言默认缓存路径挂载，CI 脚本无需任何缓存配置即可生效 |
+| `--docker-volumes $${CACHE_BASE}/xxx:/xxx` 等 | ⚠️ 动态获取宿主机路径后挂载，零硬编码，CI 脚本无需任何缓存配置即可生效 |
 | Docker Socket 挂载 | Linux 需要 `/var/run/docker.sock:/var/run/docker.sock`；Windows 无需挂载，通过 `--docker-host` TCP 连接 |
 | `gitlab-runner run` | 注册完成后启动 Runner 服务，必须放在 `&&` 之后 |
 
@@ -185,6 +221,8 @@ Runner 通过 `--docker-volumes` 按各语言默认缓存路径挂载卷，**零
 | **Python/pip** | `/root/.cache/pip` | `./data/ci-cache/pip/` | 无需配置 |
 | **Gradle** | `/root/.gradle/caches` | `./data/ci-cache/gradle/` | 无需配置 |
 | **Go** | `/root/go/pkg/mod` | `./data/ci-cache/go/` | 无需配置 |
+| **Runner 缓存** | `/cache` | `./data/ci-cache/cache/` | 无需配置 |
+| **Runner 构建** | `/builds` | `./data/ci-cache/builds/` | 无需配置 |
 
 ### 缓存可见性操作
 
@@ -217,6 +255,7 @@ rm -rf ./data/ci-cache/*
 | Runner 注册后重启重复注册 | entrypoint 每次启动都执行 register | 注册成功后可移除 entrypoint，改用默认入口；或确保 config 已持久化到 volume |
 | CI 作业中无法使用 Docker | 未配置 Docker 连接 | Windows：添加 `--docker-host tcp://host.docker.internal:2375`；Linux：添加 `--docker-volumes /var/run/docker.sock:/var/run/docker.sock` |
 | Maven 工程构建失败 | 默认镜像 alpine 无 JDK/Maven | 在 `.gitlab-ci.yml` 中通过 `image` 指定 maven 镜像 |
+| 出现 `runner-xxx-cache-xxx` 孤儿卷 | `/cache` 和 `/builds` 未 bind mount，Runner 自动创建 named volume | 将 `/cache` 和 `/builds` 也 bind mount 到 `./data/ci-cache/` 下 |
 | `request_concurrency` 警告 | 默认并发请求数为 1 | 在 `config.toml` 中设置 `request_concurrency = 4` |
 
 ---
@@ -271,7 +310,7 @@ shutdown_timeout = 0              # 优雅关闭超时时间（秒），0 表示
     disable_entrypoint_overwrite = false  # 是否禁止覆盖容器入口点
     oom_kill_disable = false      # 是否禁用 OOM Killer
     disable_cache = false         # 是否禁用缓存
-    volumes = ["/root/.m2/repository:/root/.m2/repository", "/root/.npm:/root/.npm", "/root/.cache/pip:/root/.cache/pip", "/root/.gradle/caches:/root/.gradle/caches", "/root/go/pkg/mod:/root/go/pkg/mod", "/cache"]  # 挂载卷：按各语言默认路径挂载，零侵入；/cache 为 Runner 默认缓存（Windows 通过 host 字段连接 Docker，无需挂载 Socket；Linux 可添加 "/var/run/docker.sock:/var/run/docker.sock"）
+    volumes = ["/host_mnt/c/Users/xxx/data/ci-cache/maven:/root/.m2/repository", ..., "/host_mnt/c/Users/xxx/data/ci-cache/cache:/cache", "/host_mnt/c/Users/xxx/data/ci-cache/builds:/builds"]  # 动态路径挂载，零硬编码；/cache 和 /builds 也用 bind mount，消除孤儿卷
     volume_keep = false           # 容器删除后是否保留卷
     shm_size = 0                  # /dev/shm 大小（字节），0 表示使用默认值
     network_mtu = 0               # 网络 MTU 值，0 表示使用默认值
@@ -284,6 +323,6 @@ shutdown_timeout = 0              # 优雅关闭超时时间（秒），0 表示
 | `concurrent` | 1 | 4~10 | 根据服务器资源调整，控制同时运行的作业数 |
 | `privileged` | false | true（如需 DinD） | Docker-in-Docker 构建需设为 true |
 | `image` | alpine:latest | 按需修改 | 修改默认镜像，或在 `.gitlab-ci.yml` 中覆盖 |
-| `volumes` | `["/cache"]` | `["/root/.m2/repository:/root/.m2/repository", "/root/.npm:/root/.npm", ...]` | 按各语言默认路径挂载，零侵入，CI 脚本无需配置 |
+| `volumes` | `["/cache"]` | `["$CACHE_BASE/maven:/root/.m2/repository", ..., "$CACHE_BASE/cache:/cache", "$CACHE_BASE/builds:/builds"]` | 动态路径挂载，零硬编码；/cache 和 /builds 也用 bind mount，消除孤儿卷 |
 
 > ⚠️ 修改 config.toml 后需重启 Runner 容器：`docker restart gitlab-runner`
