@@ -93,6 +93,7 @@ services:
           --docker-volumes $${CACHE_BASE}/go:/root/go/pkg/mod \
           --docker-volumes $${CACHE_BASE}/cache:/cache \
           --docker-volumes $${CACHE_BASE}/builds:/builds &&
+        sed -i 's/concurrent = 1/concurrent = 4/' /etc/gitlab-runner/config.toml &&
         gitlab-runner run
     networks:
       - gitlab-net
