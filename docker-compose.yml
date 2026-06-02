@@ -10,6 +10,15 @@ services:
         gitlab_rails['gitlab_shell_ssh_port'] = 2222
         gitlab_rails['initial_root_password'] = 'Password2024!'
         gitlab_rails['time_zone'] = 'Asia/Shanghai'
+        # 内存优化配置（单机学习用）
+        puma['worker_processes'] = 1
+        puma['threads_per_worker'] = 2
+        sidekiq['max_concurrency'] = 5
+        postgresql['shared_buffers'] = '256MB'
+        postgresql['max_connections'] = 200
+        redis['maxmemory'] = '256mb'
+        # 关闭 Prometheus 监控（省约 500MB）
+        prometheus_monitoring['enable'] = false
     ports:
       - '8929:8929'
       - '2222:22'
@@ -58,12 +67,10 @@ services:
     environment:
       - CI_SERVER_URL=http://192.168.56.1:8929
       - DOCKER_HOST=tcp://host.docker.internal:2375
-      - TZ=Asia/Shanghai
     entrypoint:
       - /bin/sh
       - -c
       - |
-        apk add --no-cache tzdata
         # 动态获取宿主机上 ci-cache 的绝对路径（无需 docker CLI）：
         # 从 /proc/1/mountinfo 读取挂载信息，找到 /root/.m2/repository 的宿主机路径
         # 自动处理 Windows(Docker Desktop) / Linux 路径差异
@@ -75,16 +82,18 @@ services:
           CACHE_BASE="/host_mnt/c$$CACHE_BASE"
         fi
         echo "Detected CI_CACHE_DIR: $${CACHE_BASE}"
-        gitlab-runner register --non-interactive \
+        # 仅在未注册时执行 register，避免重复注册导致 runner 累加
+        if ! grep -q 'glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw' /etc/gitlab-runner/config.toml 2>/dev/null; then
+          gitlab-runner register --non-interactive \
           --url http://192.168.56.1:8929 \
           --token glrt-V3adCLJpL99TdLsNQAl7CG86MQp0OjEKdToxCw.01.120hxliu5 \
           --executor docker \
           --docker-image alpine:latest \
           --description 'docker-runner' \
-          --docker-host tcp://host.docker.internal:2375 \
           --docker-disable-cache=true \
           --docker-pull-policy if-not-present \
           --docker-network-mode gitlab_gitlab-net \
+          --docker-host tcp://host.docker.internal:2375 \
           --env TZ=Asia/Shanghai \
           --docker-volumes $${CACHE_BASE}/maven:/root/.m2/repository \
           --docker-volumes $${CACHE_BASE}/npm:/root/.npm \
@@ -92,8 +101,9 @@ services:
           --docker-volumes $${CACHE_BASE}/gradle:/root/.gradle/caches \
           --docker-volumes $${CACHE_BASE}/go:/root/go/pkg/mod \
           --docker-volumes $${CACHE_BASE}/cache:/cache \
-          --docker-volumes $${CACHE_BASE}/builds:/builds &&
-        sed -i 's/concurrent = 1/concurrent = 4/' /etc/gitlab-runner/config.toml &&
+          --docker-volumes $${CACHE_BASE}/builds:/builds
+        fi
+        sed -i 's/concurrent = [0-9]*/concurrent = 7/' /etc/gitlab-runner/config.toml
         gitlab-runner run
     networks:
       - gitlab-net
